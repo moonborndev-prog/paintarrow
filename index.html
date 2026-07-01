@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Akış</title>
+<style>
+  :root{
+    --paper:#efe9dd; --ink:#2b2622; --line:#2b2622;
+    --c-A:#c76b52; --c-B:#3f8e8a; --c-C:#d8a53c; --c-D:#4a5a86; --c-E:#8a6ea8;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;height:100%;background:var(--paper);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;overscroll-behavior:none}
+  #wrap{max-width:520px;margin:0 auto;height:100%;display:flex;flex-direction:column}
+  header{display:flex;align-items:baseline;justify-content:space-between;padding:14px 18px 6px}
+  h1{font-size:18px;font-weight:700;letter-spacing:.14em;margin:0;text-transform:uppercase}
+  #meta{font-size:14px;opacity:.7;font-variant-numeric:tabular-nums}
+  #hint{padding:0 18px;font-size:13px;opacity:.55;height:18px}
+  #stage{flex:1;display:flex;align-items:center;justify-content:center;padding:8px 14px}
+  canvas{touch-action:none;border-radius:10px}
+  footer{display:flex;gap:10px;padding:10px 18px calc(16px + env(safe-area-inset-bottom))}
+  button{flex:1;border:1.5px solid var(--line);background:transparent;color:var(--ink);
+    font-size:15px;font-weight:600;padding:12px;border-radius:10px;letter-spacing:.02em}
+  button:active{background:var(--ink);color:var(--paper)}
+  button:disabled{opacity:.3}
+  #win{position:fixed;inset:0;display:none;align-items:center;justify-content:center;
+    flex-direction:column;background:rgba(239,233,221,.94);text-align:center;padding:24px}
+  #win .cat{font-size:76px;transform:scale(.4);opacity:0;transition:.5s cubic-bezier(.2,1.4,.4,1)}
+  #win.on .cat{transform:scale(1);opacity:1}
+  #win h2{font-size:22px;letter-spacing:.06em;margin:6px 0 2px}
+  #win p{opacity:.6;margin:0 0 20px}
+  #win button{max-width:220px}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <header><h1>Akış</h1><div id="meta"></div></header>
+  <div id="hint">Bir bölgeye bas, komşulardan birine doğru kaydır</div>
+  <div id="stage"><canvas id="cv"></canvas></div>
+  <footer>
+    <button id="undo">Geri al</button>
+    <button id="solve">Çözüm</button>
+    <button id="reset">Yeniden</button>
+  </footer>
+</div>
+<div id="win">
+  <div class="cat">😺</div>
+  <h2 id="wtitle">Çözüldü!</h2>
+  <p id="wsub"></p>
+  <button id="next">Sonraki</button>
+</div>
+<script>
+const COLORS={A:'--c-A',B:'--c-B',C:'--c-C',D:'--c-D',E:'--c-E'};
+const cssv=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+
+// BFS-verified levels (budget = minimum moves under the "merge into a chosen neighbour" rule)
+const LEVELS=[
+  {W:4,H:4,budget:3,cells:['A','A','B','B','A','A','B','B','C','C','D','D','C','C','D','D']},
+  {W:4,H:4,budget:4,cells:['B','A','B','C','C','C','A','A','D','D','D','A','D','D','D','A']},
+  {W:4,H:5,budget:4,cells:['B','B','B','C','A','B','A','C','D','D','A','A','C','C','A','A','A','C','D','D']},
+  {W:5,H:5,budget:4,cells:['B','B','A','A','A','A','B','B','A','C','B','C','C','A','C','D','D','C','D','D','D','D','C','D','D']},
+  {W:4,H:4,budget:5,cells:['A','B','E','E','B','A','C','C','A','A','C','C','D','A','C','C']},
+  {W:5,H:5,budget:5,cells:['B','B','A','C','C','A','A','B','D','D','B','B','C','A','A','B','B','C','A','D','C','C','C','D','D']},
+];
+
+let li=0, L, cells, moves, undoStack, sel=null, drag=null;
+let solveMode=false, solvePath=[], solveStep=0, solveTarget=-1;
+let flash=null, flashStart=0;
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+let cs=0, DPR=Math.min(window.devicePixelRatio||1,3);
+
+function loadLevel(i){
+  L=LEVELS[i]; cells=L.cells.slice(); moves=0; undoStack=[]; sel=null; drag=null; flash=null;
+  solveMode=false; solvePath=[]; solveStep=0; solveTarget=-1;
+  document.getElementById('hint').textContent='Bir bölgeye bas, komşulardan birine doğru kaydır';
+  layout(); render(); updateMeta();
+}
+function updateMeta(){ document.getElementById('meta').textContent=`Bölüm ${li+1} · Hamle ${moves}/${L.budget}`;
+  document.getElementById('undo').disabled=undoStack.length===0; }
+
+// ---- region logic ----
+function label(){
+  const {W,H}=L, lab=new Array(W*H).fill(-1); let n=0;
+  for(let i=0;i<W*H;i++){ if(lab[i]>=0)continue; const c0=cells[i],st=[i]; lab[i]=n;
+    while(st.length){ const p=st.pop(),r=p/W|0,q=p%W,nb=[];
+      if(q>0)nb.push(p-1); if(q<W-1)nb.push(p+1); if(r>0)nb.push(p-W); if(r<H-1)nb.push(p+W);
+      for(const m of nb) if(lab[m]<0&&cells[m]===c0){lab[m]=n;st.push(m);} } n++; }
+  return {lab,n};
+}
+function unified(){ return cells.every(c=>c===cells[0]); }
+function centroidOf(lab,id){ const {W,H}=L; let sx=0,sy=0,ct=0;
+  for(let p=0;p<W*H;p++) if(lab[p]===id){sx+=(p%W)+.5;sy+=(p/W|0)+.5;ct++;}
+  return [sx/ct*cs, sy/ct*cs]; }
+function adjacentRegions(lab,srcLab){ const {W,H}=L, s=new Set();
+  for(let p=0;p<W*H;p++){ if(lab[p]!==srcLab)continue; const r=p/W|0,q=p%W;
+    if(q>0&&lab[p-1]!==srcLab)s.add(lab[p-1]); if(q<W-1&&lab[p+1]!==srcLab)s.add(lab[p+1]);
+    if(r>0&&lab[p-W]!==srcLab)s.add(lab[p-W]); if(r<H-1&&lab[p+W]!==srcLab)s.add(lab[p+W]); }
+  return [...s]; }
+// target = adjacent region most in the direction the finger is dragging (from the press point)
+function pickTarget(lab,srcLab,px,py,cx,cy){
+  const pvx=cx-px,pvy=cy-py, pl=Math.hypot(pvx,pvy)||1; let best=-1,bd=-2;
+  for(const t of adjacentRegions(lab,srcLab)){ const [tx,ty]=centroidOf(lab,t);
+    const vx=tx-px,vy=ty-py, vl=Math.hypot(vx,vy)||1; const dot=(vx*pvx+vy*pvy)/(vl*pl);
+    if(dot>bd){bd=dot;best=t;} }
+  return best; }
+function borderMid(lab,srcLab,tgt){ const {W,H}=L; let sx=0,sy=0,ct=0;
+  for(let p=0;p<W*H;p++){ if(lab[p]!==srcLab)continue; const r=p/W|0,q=p%W;
+    if(q>0&&lab[p-1]===tgt){sx+=q*cs;sy+=(r+.5)*cs;ct++;}
+    if(q<W-1&&lab[p+1]===tgt){sx+=(q+1)*cs;sy+=(r+.5)*cs;ct++;}
+    if(r>0&&lab[p-W]===tgt){sx+=(q+.5)*cs;sy+=r*cs;ct++;}
+    if(r<H-1&&lab[p+W]===tgt){sx+=(q+.5)*cs;sy+=(r+1)*cs;ct++;} }
+  return ct?[sx/ct,sy/ct]:centroidOf(lab,tgt); }
+
+function applyTarget(srcLab,tgtLab){
+  const {lab}=label(); let sc=null;
+  for(let p=0;p<L.W*L.H;p++) if(lab[p]===srcLab){sc=cells[p];break;}
+  const tcells=[]; for(let p=0;p<L.W*L.H;p++) if(lab[p]===tgtLab){cells[p]=sc; tcells.push(p);}
+  return tcells;
+}
+function commitTo(tgt){
+  undoStack.push(cells.slice());
+  const tcells=applyTarget(sel,tgt);
+  moves++; beep(520+moves*40); vib(12);
+  flash=tcells; flashStart=performance.now(); requestAnimationFrame(animate);
+  sel=null; drag=null; updateMeta();
+  if(unified())win();
+}
+
+// ---- layout & render ----
+function layout(){
+  const stage=document.getElementById('stage');
+  const availW=stage.clientWidth-4, availH=stage.clientHeight-4;
+  cs=Math.floor(Math.min(availW/L.W, availH/L.H));
+  const w=cs*L.W, h=cs*L.H; cv.style.width=w+'px'; cv.style.height=h+'px';
+  cv.width=w*DPR; cv.height=h*DPR; ctx.setTransform(DPR,0,0,DPR,0,0);
+}
+function strokeRegion(lab,id,color,width,dash,inset){
+  const {W,H}=L, g=inset||0;
+  ctx.save(); ctx.strokeStyle=color; ctx.lineWidth=width; ctx.setLineDash(dash||[]); ctx.lineCap='round'; ctx.beginPath();
+  for(let p=0;p<W*H;p++){ if(lab[p]!==id)continue; const r=p/W|0,q=p%W;
+    if(q===0||lab[p-1]!==id){ctx.moveTo(q*cs+g,r*cs+g);ctx.lineTo(q*cs+g,(r+1)*cs-g);}
+    if(q===W-1||lab[p+1]!==id){ctx.moveTo((q+1)*cs-g,r*cs+g);ctx.lineTo((q+1)*cs-g,(r+1)*cs-g);}
+    if(r===0||lab[p-W]!==id){ctx.moveTo(q*cs+g,r*cs+g);ctx.lineTo((q+1)*cs-g,r*cs+g);}
+    if(r===H-1||lab[p+W]!==id){ctx.moveTo(q*cs+g,(r+1)*cs-g);ctx.lineTo((q+1)*cs-g,(r+1)*cs-g);}
+  }
+  ctx.stroke(); ctx.restore();
+}
+// minimal arrow sitting on the shared border, pointing from source into target
+function drawMiniArrow(mx,my,angle,s){
+  ctx.save(); ctx.translate(mx,my); ctx.rotate(angle);
+  const draw=(color,w)=>{ ctx.strokeStyle=color; ctx.lineWidth=w; ctx.lineCap='round'; ctx.lineJoin='round';
+    ctx.beginPath();
+    ctx.moveTo(-s*0.5,0); ctx.lineTo(s*0.5,0);
+    ctx.moveTo(s*0.14,-s*0.34); ctx.lineTo(s*0.5,0); ctx.lineTo(s*0.14,s*0.34);
+    ctx.stroke(); };
+  draw('rgba(43,38,34,.55)', Math.max(3,cs*0.055));
+  draw('#fff', Math.max(1.6,cs*0.032));
+  ctx.restore();
+}
+function drawPreview(lab,srcLab,tgtLab){
+  strokeRegion(lab,tgtLab,'rgba(255,255,255,.9)',2,[6,5],4);
+  const [scx,scy]=centroidOf(lab,srcLab), [tcx,tcy]=centroidOf(lab,tgtLab);
+  const [mx,my]=borderMid(lab,srcLab,tgtLab);
+  drawMiniArrow(mx,my, Math.atan2(tcy-scy,tcx-scx), Math.max(cs*0.5,18));
+  strokeRegion(lab,srcLab,'#fff',3,[],2);
+}
+function render(){
+  const {W,H}=L, {lab}=label();
+  ctx.clearRect(0,0,cv.width,cv.height);
+  for(let r=0;r<H;r++)for(let q=0;q<W;q++){ const p=r*W+q;
+    ctx.fillStyle=cssv(COLORS[cells[p]]); ctx.fillRect(q*cs,r*cs,cs+.5,cs+.5); }
+  if(flash){ const dt=performance.now()-flashStart, a=Math.max(0,1-dt/220);
+    ctx.save(); ctx.fillStyle='rgba(255,255,255,'+(a*0.85)+')';
+    for(const p of flash){ const r=p/W|0,q=p%W; ctx.fillRect(q*cs,r*cs,cs,cs);} ctx.restore(); }
+  ctx.strokeStyle=cssv('--line'); ctx.lineWidth=2.5; ctx.lineCap='round'; ctx.beginPath();
+  for(let r=0;r<H;r++)for(let q=0;q<W;q++){ const p=r*W+q;
+    if(q===W-1||lab[p]!==lab[p+1]){ ctx.moveTo((q+1)*cs,r*cs); ctx.lineTo((q+1)*cs,(r+1)*cs);}
+    if(r===H-1||lab[p]!==lab[p+W]){ ctx.moveTo(q*cs,(r+1)*cs); ctx.lineTo((q+1)*cs,(r+1)*cs);}
+    if(q===0){ctx.moveTo(0,r*cs);ctx.lineTo(0,(r+1)*cs);} if(r===0){ctx.moveTo(q*cs,0);ctx.lineTo((q+1)*cs,0);} }
+  ctx.stroke();
+  // preview (drag target OR solution step): dashed target + minimal border arrow + source outline
+  if(drag && drag.cand>=0) drawPreview(lab,sel,drag.cand);
+  else if(solveMode && sel!=null && solveTarget>=0) drawPreview(lab,sel,solveTarget);
+  else if(sel!=null) strokeRegion(lab,sel,'#fff',3,[],2);
+}
+function animate(){ if(!flash)return; const dt=performance.now()-flashStart;
+  render(); if(dt<220) requestAnimationFrame(animate); else {flash=null; render();} }
+
+// ---- input: press a region, drag toward a neighbour, release to merge ----
+function localXY(e){ const rc=cv.getBoundingClientRect(); return [e.clientX-rc.left,e.clientY-rc.top]; }
+function cellAt(x,y){ const q=Math.floor(x/cs),r=Math.floor(y/cs);
+  if(q<0||r<0||q>=L.W||r>=L.H)return -1; return r*L.W+q; }
+
+cv.addEventListener('pointerdown',e=>{ e.preventDefault();
+  if(solveMode){ advanceSolution(); return; }
+  const [x,y]=localXY(e), p=cellAt(x,y);
+  if(p<0){ sel=null; drag=null; render(); return; }
+  const {lab}=label(); sel=lab[p]; drag={x0:x,y0:y,cand:-1}; render();
+});
+cv.addEventListener('pointermove',e=>{ if(!drag||sel==null)return; e.preventDefault();
+  const [x,y]=localXY(e), p=cellAt(x,y), {lab}=label();
+  if(p<0 || lab[p]===sel){ drag.cand=-1; render(); return; }   // back on source (or outside) -> hide arrow
+  const reg=lab[p], adj=adjacentRegions(lab,sel);
+  drag.cand = adj.includes(reg) ? reg : pickTarget(lab,sel,drag.x0,drag.y0,x,y);
+  render();
+});
+cv.addEventListener('pointerup',e=>{
+  if(drag && sel!=null && drag.cand>=0){ commitTo(drag.cand); }
+  else { sel=null; drag=null; render(); }
+});
+cv.addEventListener('pointercancel',()=>{ sel=null; drag=null; render(); });
+
+document.getElementById('undo').onclick=()=>{ if(!undoStack.length)return;
+  cells=undoStack.pop(); moves=Math.max(0,moves-1); sel=null; drag=null; flash=null; render();updateMeta(); };
+document.getElementById('reset').onclick=()=>loadLevel(li);
+document.getElementById('solve').onclick=()=>{ if(solveMode){ loadLevel(li); } else { startSolution(); } };
+
+// ---- optimal solution (client-side BFS with path reconstruction) ----
+function solvePathFor(idx){
+  const Lx=LEVELS[idx], W=Lx.W, H=Lx.H, start=Lx.cells.slice();
+  if(start.every(c=>c===start[0])) return [];
+  const lab_=cs=>{ const lab=new Array(W*H).fill(-1); let n=0;
+    for(let i=0;i<W*H;i++){ if(lab[i]>=0)continue; const c0=cs[i],st=[i]; lab[i]=n;
+      while(st.length){ const p=st.pop(),r=p/W|0,q=p%W,nb=[];
+        if(q>0)nb.push(p-1);if(q<W-1)nb.push(p+1);if(r>0)nb.push(p-W);if(r<H-1)nb.push(p+W);
+        for(const m of nb)if(lab[m]<0&&cs[m]===c0){lab[m]=n;st.push(m);} } n++; } return lab; };
+  const prev=new Map(); prev.set(start.join(''),null);
+  let fr=[start], cap=500000;
+  while(fr.length){ const nx=[];
+    for(const st of fr){ const lab=lab_(st); const seen=new Set();
+      for(let p=0;p<W*H;p++){ const r=p/W|0,q=p%W,a=lab[p];
+        const nbs=[]; if(q<W-1)nbs.push(p+1); if(r<H-1)nbs.push(p+W);
+        for(const m of nbs){ const b=lab[m]; if(a===b)continue;
+          for(const pr of [[a,b],[b,a]]){ const S=pr[0],T=pr[1], k=S+','+T; if(seen.has(k))continue; seen.add(k);
+            let scell=-1,tcell=-1; for(let i=0;i<W*H;i++){ if(scell<0&&lab[i]===S)scell=i; if(tcell<0&&lab[i]===T)tcell=i; if(scell>=0&&tcell>=0)break; }
+            const sc=st[scell]; const child=st.slice(); for(let i=0;i<W*H;i++) if(lab[i]===T) child[i]=sc;
+            const ck=child.join(''); if(prev.has(ck))continue; prev.set(ck,{p:st.join(''),m:[scell,tcell]});
+            if(child.every(c=>c===child[0])){ const path=[]; let cur=ck;
+              while(prev.get(cur)){ const e=prev.get(cur); path.push(e.m); cur=e.p; } return path.reverse(); }
+            nx.push(child);
+          } } }
+      if(prev.size>cap) return null;
+    }
+    fr=nx;
+  }
+  return null;
+}
+function startSolution(){
+  const path=solvePathFor(li);
+  if(!path){ document.getElementById('hint').textContent='Çözüm hesaplanamadı'; return; }
+  cells=LEVELS[li].cells.slice(); moves=0; undoStack=[]; drag=null; flash=null;
+  solveMode=true; solvePath=path; solveStep=0;
+  document.getElementById('undo').disabled=true;
+  showSolveStep();
+}
+function showSolveStep(){
+  const {lab}=label();
+  if(solveStep>=solvePath.length){ sel=null; solveTarget=-1; render();
+    document.getElementById('hint').textContent=`Optimal çözüm: ${solvePath.length} hamle · dokun = çık`; return; }
+  const mv=solvePath[solveStep]; sel=lab[mv[0]]; solveTarget=lab[mv[1]];
+  document.getElementById('hint').textContent=`Çözüm ${solveStep+1}/${solvePath.length} · dokun = sonraki`;
+  render();
+}
+function advanceSolution(){
+  if(solveStep>=solvePath.length){ loadLevel(li); return; }   // finished -> tap exits
+  const {lab}=label(), mv=solvePath[solveStep], src=lab[mv[0]], tgt=lab[mv[1]];
+  const tcells=applyTarget(src,tgt);
+  moves++; beep(520+moves*40); vib(12);
+  flash=tcells; flashStart=performance.now(); requestAnimationFrame(animate);
+  solveStep++; sel=null; solveTarget=-1; updateMeta();
+  setTimeout(()=>{ if(solveMode) showSolveStep(); }, 240);
+}
+document.getElementById('next').onclick=()=>{ document.getElementById('win').classList.remove('on');
+  document.getElementById('win').style.display='none'; li=(li+1)%LEVELS.length; loadLevel(li); };
+
+function win(){ setTimeout(()=>{ render();
+  const w=document.getElementById('win'); const ok=moves<=L.budget;
+  document.getElementById('wtitle').textContent= ok?'Çözüldü!':'Bitti';
+  document.getElementById('wsub').textContent= ok?`${moves} hamle · en az ${L.budget}`:`${moves} hamle (hedef ${L.budget})`;
+  w.style.display='flex'; requestAnimationFrame(()=>w.classList.add('on')); }, 240);
+  beep(880);vib([20,40,20]);
+}
+
+let ac; function beep(f){ try{ac=ac||new(window.AudioContext||webkitAudioContext)();
+  const o=ac.createOscillator(),g=ac.createGain(); o.frequency.value=f; o.type='sine';
+  g.gain.value=.05; o.connect(g);g.connect(ac.destination); o.start();
+  g.gain.exponentialRampToValueAtTime(.0001,ac.currentTime+.12); o.stop(ac.currentTime+.13);}catch(e){} }
+function vib(p){ if(navigator.vibrate)navigator.vibrate(p); }
+
+window.addEventListener('resize',()=>{layout(); render();});
+loadLevel(0);
+</script>
+</body>
+</html>
